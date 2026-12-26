@@ -1139,6 +1139,26 @@
         </div>
       </div>
 
+      <!-- Challenge Invite Overlay (Shown to Friend after Scanning Challenge QR) -->
+      <div class="overlay hidden" id="invite-overlay">
+        <div class="panel qr-panel">
+          <div style="font-size: 40px; line-height: 1; margin-bottom: 4px;">⚔️</div>
+          <h2 style="font-size: 22px; font-weight: 900; color: #0f172a;">You've Been Challenged!</h2>
+          <div class="matchup-pill" id="invite-room-pill">Room #---- · Waiting for you!</div>
+          <p class="qr-hint" id="invite-msg" style="margin-top: 8px; line-height: 1.4;">
+            Install <strong>Chicken &amp; Banana</strong> as an app on your phone, then jump straight into your friend's match!
+          </p>
+          <div id="invite-manual-tip" style="display:none; margin-top: 8px; background: #fff7ed; border: 2px solid #fb923c; border-radius: 12px; padding: 8px 10px; font-size: 12px; font-weight: 800; color: #9a3412;">
+            Open your browser menu and tap <strong>Add to Home Screen</strong> (or <strong>Install App</strong>)—then open the app or tap below to join!
+          </div>
+          <div class="btn-row" style="margin-top: 12px; flex-direction: column;">
+            <button class="challenge-btn" id="btn-invite-install" style="width: 100%;">📲 Download App &amp; Join!</button>
+            <button class="play-btn" id="btn-invite-join" style="width: 100%; font-size: 16px; padding: 9px 18px;">▶ Play &amp; Join Match Now</button>
+            <button class="sec-btn" id="btn-invite-cancel" style="width: 100%; font-size: 13px; padding: 7px 14px;">Cancel</button>
+          </div>
+        </div>
+      </div>
+
       <!-- Challenge a Friend (2-Phone Live QR) Overlay -->
       <div class="overlay hidden" id="lobby-overlay">
         <div class="panel qr-panel">
@@ -4428,7 +4448,7 @@
           lobbyRoomCodeEl.textContent = code;
           const joinUrl = `${getPageBaseUrl()}?join=${code}`;
           drawQrOnCanvas(lobbyQrCanvas, joinUrl);
-          lobbyStatusEl.textContent = "Have your friend scan this QR code to start the match!";
+          lobbyStatusEl.textContent = "Have your friend scan this QR to download the app & join your match!";
           updateTouchLayout();
         });
 
@@ -4540,7 +4560,7 @@
           lobbyRoomCodeEl.textContent = data.room;
           const joinUrl = `${getPageBaseUrl()}?join=${data.room}`;
           drawQrOnCanvas(lobbyQrCanvas, joinUrl);
-          lobbyStatusEl.textContent = "Have your friend scan this QR code to start the match!";
+          lobbyStatusEl.textContent = "Have your friend scan this QR to download the app & join your match!";
           updateTouchLayout();
           startNetLoop();
         } catch (err) {
@@ -4586,8 +4606,10 @@
 
           menuOverlay.classList.add("hidden");
           lobbyOverlay.classList.add("hidden");
+          inviteOverlay.classList.add("hidden");
           pauseOverlay.classList.add("hidden");
           victoryOverlay.classList.add("hidden");
+          try { localStorage.removeItem("cb_pending_join"); } catch (e) {}
           updateTouchLayout();
           syncHud();
           const myEmoji = net.guestChar === "chicken" ? "🐔 CHICKEN" : "🍌 BANANA";
@@ -4610,15 +4632,83 @@
         if (e.key === "Enter") joinNetGame(joinCodeInput.value);
       });
 
-      // Auto-join if opened by scanning Phone 1's Host QR code (?join=1234)
-      (() => {
+      // ---------- Challenge Invite (Download App -> Join Friend) Flow ----------
+      const inviteOverlay = document.getElementById("invite-overlay");
+      const inviteRoomPill = document.getElementById("invite-room-pill");
+      const inviteManualTip = document.getElementById("invite-manual-tip");
+      const btnInviteInstall = document.getElementById("btn-invite-install");
+      const btnInviteJoin = document.getElementById("btn-invite-join");
+      const btnInviteCancel = document.getElementById("btn-invite-cancel");
+      let pendingInviteCode = "";
+
+      function isStandaloneApp() {
+        return (
+          (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) ||
+          window.navigator.standalone === true
+        );
+      }
+
+      function savePendingJoin(code) {
         try {
-          const joinParam = new URLSearchParams(window.location.search).get("join");
-          if (joinParam && /^\d{4}$/.test(joinParam)) {
-            joinNetGame(joinParam);
+          localStorage.setItem("cb_pending_join", JSON.stringify({ code, ts: Date.now() }));
+        } catch (e) {}
+      }
+
+      function loadPendingJoin() {
+        try {
+          const raw = localStorage.getItem("cb_pending_join");
+          if (!raw) return "";
+          const parsed = JSON.parse(raw);
+          if (parsed && /^\d{4}$/.test(parsed.code) && Date.now() - parsed.ts < 10 * 60 * 1000) {
+            return parsed.code;
           }
         } catch (e) {}
-      })();
+        return "";
+      }
+
+      function showChallengeInvite(code) {
+        pendingInviteCode = code;
+        savePendingJoin(code);
+        inviteRoomPill.textContent = `Room #${code} · Waiting for you!`;
+        inviteManualTip.style.display = "none";
+        btnInviteInstall.textContent = "📲 Download App & Join!";
+        menuOverlay.classList.add("hidden");
+        inviteOverlay.classList.remove("hidden");
+      }
+
+      btnInviteInstall.addEventListener("click", async () => {
+        ensureAudio();
+        if (pendingInviteCode) savePendingJoin(pendingInviteCode);
+        if (deferredInstallPrompt) {
+          try {
+            deferredInstallPrompt.prompt();
+            await deferredInstallPrompt.userChoice;
+          } catch (e) {}
+          deferredInstallPrompt = null;
+          inviteOverlay.classList.add("hidden");
+          if (pendingInviteCode) joinNetGame(pendingInviteCode);
+          return;
+        }
+        // For browsers using menu-based Add to Home Screen: show quick instructions
+        if (inviteManualTip.style.display === "none") {
+          inviteManualTip.style.display = "block";
+          btnInviteInstall.textContent = "✅ Ready — Join Match Now!";
+        } else {
+          inviteOverlay.classList.add("hidden");
+          if (pendingInviteCode) joinNetGame(pendingInviteCode);
+        }
+      });
+
+      btnInviteJoin.addEventListener("click", () => {
+        inviteOverlay.classList.add("hidden");
+        if (pendingInviteCode) joinNetGame(pendingInviteCode);
+      });
+
+      btnInviteCancel.addEventListener("click", () => {
+        inviteOverlay.classList.add("hidden");
+        try { localStorage.removeItem("cb_pending_join"); } catch (e) {}
+        openMenu();
+      });
 
       // Register offline Service Worker for full Installable App (PWA) support
       if ("serviceWorker" in navigator && /^https?:/i.test(window.location.protocol)) {
@@ -4631,7 +4721,30 @@
         e.preventDefault();
         deferredInstallPrompt = e;
         if (btnDownloadMenu) btnDownloadMenu.textContent = "📲 Install App";
+        if (!inviteOverlay.classList.contains("hidden")) {
+          btnInviteInstall.textContent = "📲 Install App & Join!";
+        }
       });
+
+      // Auto-handle scanning Phone 1's Challenge QR (?join=1234) or reopening newly installed app
+      (() => {
+        try {
+          const joinParam = new URLSearchParams(window.location.search).get("join");
+          if (joinParam && /^\d{4}$/.test(joinParam)) {
+            if (isStandaloneApp()) {
+              joinNetGame(joinParam);
+            } else {
+              showChallengeInvite(joinParam);
+            }
+          } else if (isStandaloneApp()) {
+            const savedCode = loadPendingJoin();
+            if (savedCode) {
+              localStorage.removeItem("cb_pending_join");
+              joinNetGame(savedCode);
+            }
+          }
+        } catch (e) {}
+      })();
 
       function downloadGameToDevice() {
         if (deferredInstallPrompt) {
@@ -4651,15 +4764,6 @@
       }
 
       document.getElementById("btn-download-menu").addEventListener("click", downloadGameToDevice);
-
-      document.querySelectorAll("#opt-qr-type .seg-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          document.querySelectorAll("#opt-qr-type .seg-btn").forEach((b) => b.classList.remove("active"));
-          btn.classList.add("active");
-          qrMode = btn.dataset.value;
-          renderQrModal();
-        });
-      });
 
       let stateBeforeQr = "menu";
       function openQrModal() {
