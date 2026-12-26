@@ -1139,6 +1139,19 @@
         </div>
       </div>
 
+      <!-- Connecting Status Overlay (Shown to Friend while Joining) -->
+      <div class="overlay hidden" id="connecting-overlay">
+        <div class="panel small-panel" style="border-color: #38bdf8;">
+          <div style="font-size: 38px; line-height: 1; margin-bottom: 6px;">📡</div>
+          <h2 id="connecting-title" style="font-size: 20px; font-weight: 900; color: #0f172a;">Joining Match...</h2>
+          <p class="qr-hint" id="connecting-status" style="margin-top: 6px; line-height: 1.4;">Connecting to your friend's phone...</p>
+          <div class="btn-row" style="margin-top: 12px;">
+            <button class="play-btn" id="btn-retry-join" style="display:none; font-size: 15px; padding: 8px 18px;">🔄 Retry</button>
+            <button class="sec-btn" id="btn-cancel-connecting">✖ Cancel</button>
+          </div>
+        </div>
+      </div>
+
       <!-- Challenge Invite Overlay (Shown to Friend after Scanning Challenge QR) -->
       <div class="overlay hidden" id="invite-overlay">
         <div class="panel qr-panel">
@@ -3801,6 +3814,8 @@
         stopNet();
         gameState = "menu";
         lobbyOverlay.classList.add("hidden");
+        if (typeof inviteOverlay !== "undefined") inviteOverlay.classList.add("hidden");
+        if (typeof connectingOverlay !== "undefined") connectingOverlay.classList.add("hidden");
         pauseOverlay.classList.add("hidden");
         victoryOverlay.classList.add("hidden");
         menuOverlay.classList.remove("hidden");
@@ -4159,15 +4174,36 @@
           try { net.peer.destroy(); } catch (e) {}
           net.peer = null;
         }
+        if (net.helloTimer) {
+          clearInterval(net.helloTimer);
+          net.helloTimer = null;
+        }
+        if (net.connectTimeout) {
+          clearTimeout(net.connectTimeout);
+          net.connectTimeout = null;
+        }
         net.transport = "http";
         net.role = null;
         net.room = "";
         net.busy = false;
+        net.guestInitialized = false;
+        net.hostStarted = false;
         net.remoteInput = { ix: 0, iy: 0, power: false };
         net.lastGuestSeq = 0;
         net.localPowerSeq = 0;
         document.getElementById("btn-play-again").style.display = "";
         document.getElementById("btn-keep-playing").style.display = "";
+      }
+
+      function isLocalLanHost() {
+        const h = window.location ? window.location.hostname : "";
+        return (
+          h === "localhost" ||
+          /^127\./.test(h) ||
+          /^10\./.test(h) ||
+          /^192\.168\./.test(h) ||
+          /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+        );
       }
 
       function getPageBaseUrl() {
@@ -4178,14 +4214,38 @@
         return DEFAULT_SHARE_URL;
       }
 
+      const PEER_CONFIG = {
+        debug: 0,
+        config: {
+          iceServers: [
+            { urls: "stun:stun.l.google.com:19302" },
+            { urls: "stun:stun1.l.google.com:19302" },
+            { urls: "stun:stun2.l.google.com:19302" },
+            { urls: "stun:stun.cloudflare.com:3478" },
+          ],
+        },
+      };
+
       function loadPeerJs() {
         if (typeof window.Peer !== "undefined") return Promise.resolve();
+        const cdns = [
+          "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js",
+          "https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js",
+        ];
         return new Promise((resolve, reject) => {
-          const s = document.createElement("script");
-          s.src = "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";
-          s.onload = () => resolve();
-          s.onerror = () => reject(new Error("PeerJS load failed"));
-          document.head.appendChild(s);
+          let idx = 0;
+          function tryNext() {
+            if (idx >= cdns.length) {
+              reject(new Error("Could not load multiplayer library"));
+              return;
+            }
+            const s = document.createElement("script");
+            s.src = cdns[idx++];
+            s.onload = () => resolve();
+            s.onerror = () => tryNext();
+            document.head.appendChild(s);
+          }
+          tryNext();
         });
       }
 
@@ -4435,13 +4495,78 @@
         }, 42);
       }
 
+      const connectingOverlay = document.getElementById("connecting-overlay");
+      const connectingTitle = document.getElementById("connecting-title");
+      const connectingStatus = document.getElementById("connecting-status");
+      const btnRetryJoin = document.getElementById("btn-retry-join");
+      let lastJoinCodeAttempt = "";
+
+      function showConnecting(code, msg, showRetry = false) {
+        lastJoinCodeAttempt = code;
+        connectingTitle.textContent = `Joining Room #${code}...`;
+        connectingStatus.textContent = msg;
+        btnRetryJoin.style.display = showRetry ? "inline-block" : "none";
+        menuOverlay.classList.add("hidden");
+        lobbyOverlay.classList.add("hidden");
+        inviteOverlay.classList.add("hidden");
+        connectingOverlay.classList.remove("hidden");
+      }
+
+      document.getElementById("btn-cancel-connecting").addEventListener("click", openMenu);
+      btnRetryJoin.addEventListener("click", () => {
+        if (lastJoinCodeAttempt) joinNetGame(lastJoinCodeAttempt);
+      });
+
+      function finishGuestJoin(hostChar, guestChar, mapId, goal) {
+        if (net.guestInitialized) return;
+        net.guestInitialized = true;
+        if (net.helloTimer) {
+          clearInterval(net.helloTimer);
+          net.helloTimer = null;
+        }
+        if (net.connectTimeout) {
+          clearTimeout(net.connectTimeout);
+          net.connectTimeout = null;
+        }
+        settings.mode = "net";
+        settings.p1Char = hostChar || "chicken";
+        settings.mapId = mapId || "farm";
+        settings.goal = goal || "race";
+        currentMap = MAPS[settings.mapId] || MAPS.farm;
+        net.guestChar = guestChar || (settings.p1Char === "chicken" ? "banana" : "chicken");
+
+        players = [
+          createPlayer("chicken", 150, H / 2, true),
+          createPlayer("banana", W - 150, H / 2, false),
+        ];
+        hazards = [];
+        pickups = [];
+        particles = [];
+        floatingTexts = [];
+        gameState = "playing";
+
+        menuOverlay.classList.add("hidden");
+        lobbyOverlay.classList.add("hidden");
+        inviteOverlay.classList.add("hidden");
+        connectingOverlay.classList.add("hidden");
+        pauseOverlay.classList.add("hidden");
+        victoryOverlay.classList.add("hidden");
+        try { localStorage.removeItem("cb_pending_join"); } catch (e) {}
+        updateTouchLayout();
+        syncHud();
+        const myEmoji = net.guestChar === "chicken" ? "🐔 CHICKEN" : "🍌 BANANA";
+        addFloatingText(W / 2, H / 2 - 40, `⚔️ JOINED! YOU ARE ${myEmoji}!`, "#4ade80", 28);
+        startNetLoop();
+      }
+
       async function hostWebRtcRoom() {
         await loadPeerJs();
         const code = String(Math.floor(1000 + Math.random() * 9000));
         net.transport = "webrtc";
         net.role = "host";
         net.room = code;
-        const peer = new window.Peer("chkbnn-" + code);
+        net.hostStarted = false;
+        const peer = new window.Peer("chkbnn-" + code, PEER_CONFIG);
         net.peer = peer;
 
         peer.on("open", () => {
@@ -4452,24 +4577,42 @@
           updateTouchLayout();
         });
 
+        peer.on("disconnected", () => {
+          if (net.peer === peer && !peer.destroyed) {
+            try { peer.reconnect(); } catch (e) {}
+          }
+        });
+
         peer.on("connection", (conn) => {
           net.conn = conn;
-          conn.on("open", () => {
+          const sendInitAndStart = () => {
             const guestChar = settings.p1Char === "chicken" ? "banana" : "chicken";
-            conn.send({
-              type: "init",
-              hostChar: settings.p1Char,
-              guestChar,
-              mapId: settings.mapId,
-              goal: settings.goal,
-            });
-            lobbyOverlay.classList.add("hidden");
-            startMatch();
-            addFloatingText(W / 2, H / 2 - 80, "⚔️ FRIEND JOINED!", "#4ade80", 28);
-            startNetLoop();
-          });
+            try {
+              conn.send({
+                type: "init",
+                hostChar: settings.p1Char,
+                guestChar,
+                mapId: settings.mapId,
+                goal: settings.goal,
+              });
+            } catch (e) {}
+            if (!net.hostStarted) {
+              net.hostStarted = true;
+              lobbyOverlay.classList.add("hidden");
+              startMatch();
+              addFloatingText(W / 2, H / 2 - 80, "⚔️ FRIEND JOINED!", "#4ade80", 28);
+              startNetLoop();
+            }
+          };
+
+          if (conn.open) sendInitAndStart();
+          conn.on("open", sendInitAndStart);
+
           conn.on("data", (msg) => {
-            if (msg && msg.type === "input" && msg.input) {
+            if (!msg) return;
+            if (msg.type === "hello") {
+              sendInitAndStart();
+            } else if (msg.type === "input" && msg.input) {
               net.remoteInput.ix = msg.input.ix || 0;
               net.remoteInput.iy = msg.input.iy || 0;
               if ((msg.input.seq || 0) > net.lastGuestSeq) {
@@ -4480,59 +4623,89 @@
           });
         });
 
-        peer.on("error", () => {
-          lobbyStatusEl.textContent = "Could not connect to live matchmaking. Check your internet connection and try again!";
+        peer.on("error", (err) => {
+          if (err && err.type === "unavailable-id") {
+            hostWebRtcRoom();
+            return;
+          }
+          lobbyStatusEl.textContent = "Matchmaking connection issue—tap Cancel and try Challenge again!";
         });
       }
 
       async function joinWebRtcRoom(code) {
+        showConnecting(code, "Loading live multiplayer...");
         await loadPeerJs();
+        showConnecting(code, `Finding Room #${code}...`);
         net.transport = "webrtc";
         net.role = "guest";
         net.room = code;
-        const peer = new window.Peer();
+        net.guestInitialized = false;
+        const peer = new window.Peer(PEER_CONFIG);
         net.peer = peer;
 
+        net.connectTimeout = setTimeout(() => {
+          if (!net.guestInitialized && net.role === "guest") {
+            showConnecting(
+              code,
+              `Couldn't reach Room #${code}. Keep Phone 1's Challenge QR screen awake & open, then tap Retry!`,
+              true
+            );
+          }
+        }, 12000);
+
         peer.on("open", () => {
-          const conn = peer.connect("chkbnn-" + code, { reliable: false });
+          showConnecting(code, `Connecting to Phone 1 (Room #${code})...`);
+          const conn = peer.connect("chkbnn-" + code, {
+            reliable: true,
+            serialization: "json",
+          });
           net.conn = conn;
+
+          const startHelloLoop = () => {
+            showConnecting(code, "Connected! Starting match...");
+            const sendHello = () => {
+              if (net.guestInitialized) return;
+              try { conn.send({ type: "hello" }); } catch (e) {}
+            };
+            sendHello();
+            if (net.helloTimer) clearInterval(net.helloTimer);
+            net.helloTimer = setInterval(sendHello, 350);
+          };
+
+          if (conn.open) startHelloLoop();
+          conn.on("open", startHelloLoop);
+
           conn.on("data", (msg) => {
             if (!msg) return;
             if (msg.type === "init") {
-              settings.mode = "net";
-              settings.p1Char = msg.hostChar;
-              settings.mapId = msg.mapId;
-              settings.goal = msg.goal;
-              currentMap = MAPS[settings.mapId] || MAPS.farm;
-              net.guestChar = msg.guestChar;
-
-              players = [
-                createPlayer("chicken", 150, H / 2, true),
-                createPlayer("banana", W - 150, H / 2, false),
-              ];
-              hazards = [];
-              pickups = [];
-              particles = [];
-              floatingTexts = [];
-              gameState = "playing";
-
-              menuOverlay.classList.add("hidden");
-              lobbyOverlay.classList.add("hidden");
-              pauseOverlay.classList.add("hidden");
-              victoryOverlay.classList.add("hidden");
-              updateTouchLayout();
-              syncHud();
-              const myEmoji = net.guestChar === "chicken" ? "🐔 CHICKEN" : "🍌 BANANA";
-              addFloatingText(W / 2, H / 2 - 40, `⚔️ JOINED! YOU ARE ${myEmoji}!`, "#4ade80", 28);
-              startNetLoop();
+              finishGuestJoin(msg.hostChar, msg.guestChar, msg.mapId, msg.goal);
             } else if (msg.type === "state" && msg.state) {
+              if (!net.guestInitialized) {
+                const hc = msg.state.hc || "chicken";
+                const gc = hc === "chicken" ? "banana" : "chicken";
+                finishGuestJoin(hc, gc, msg.state.m || "farm", msg.state.g || "race");
+              }
               applyHostStateOnGuest(msg.state);
+            }
+          });
+
+          conn.on("error", () => {
+            if (!net.guestInitialized) {
+              showConnecting(code, `Connection error joining Room #${code}. Tap Retry!`, true);
             }
           });
         });
 
-        peer.on("error", () => {
-          alert("Could not find Room " + code + ". Make sure your friend has the Challenge QR open!");
+        peer.on("error", (err) => {
+          if (net.connectTimeout) {
+            clearTimeout(net.connectTimeout);
+            net.connectTimeout = null;
+          }
+          const msg =
+            err && err.type === "peer-unavailable"
+              ? `Room #${code} not found! Make sure Phone 1 still has the Challenge QR open.`
+              : `Could not connect to Room #${code}. Check your connection and tap Retry!`;
+          showConnecting(code, msg, true);
         });
       }
 
@@ -4547,29 +4720,34 @@
         pauseOverlay.classList.add("hidden");
         victoryOverlay.classList.add("hidden");
         lobbyOverlay.classList.remove("hidden");
-        try {
-          const base = getApiBase();
-          const url = `${base}/api/create?char=${settings.p1Char}&map=${settings.mapId}&goal=${settings.goal}`;
-          const res = await fetch(url, { method: "POST" });
-          if (!res.ok) throw new Error("Static host");
-          const data = await res.json();
-          if (!data.ok) throw new Error("Static host");
-          net.transport = "http";
-          net.role = "host";
-          net.room = data.room;
-          lobbyRoomCodeEl.textContent = data.room;
-          const joinUrl = `${getPageBaseUrl()}?join=${data.room}`;
-          drawQrOnCanvas(lobbyQrCanvas, joinUrl);
-          lobbyStatusEl.textContent = "Have your friend scan this QR to download the app & join your match!";
-          updateTouchLayout();
-          startNetLoop();
-        } catch (err) {
-          // On static HTTPS hosting (Firebase Hosting / GitHub Pages / Netlify), use instant WebRTC P2P!
+
+        if (isLocalLanHost()) {
           try {
-            await hostWebRtcRoom();
-          } catch (e2) {
-            lobbyStatusEl.textContent = "Could not create live challenge room. Check your connection and try again!";
+            const base = getApiBase();
+            const url = `${base}/api/create?char=${settings.p1Char}&map=${settings.mapId}&goal=${settings.goal}`;
+            const res = await fetch(url, { method: "POST" });
+            if (!res.ok) throw new Error("No local API");
+            const data = await res.json();
+            if (!data.ok) throw new Error("No local API");
+            net.transport = "http";
+            net.role = "host";
+            net.room = data.room;
+            lobbyRoomCodeEl.textContent = data.room;
+            const joinUrl = `${getPageBaseUrl()}?join=${data.room}`;
+            drawQrOnCanvas(lobbyQrCanvas, joinUrl);
+            lobbyStatusEl.textContent = "Have your friend scan this QR to download the app & join your match!";
+            updateTouchLayout();
+            startNetLoop();
+            return;
+          } catch (err) {
+            // Fall through to WebRTC
           }
+        }
+
+        try {
+          await hostWebRtcRoom();
+        } catch (e2) {
+          lobbyStatusEl.textContent = "Could not create live challenge room. Check your internet and try again!";
         }
       }
 
@@ -4578,49 +4756,28 @@
         if (code.length !== 4) return;
         ensureAudio();
         stopNet();
-        try {
-          const base = getApiBase();
-          const res = await fetch(`${base}/api/join?room=${encodeURIComponent(code)}`);
-          if (!res.ok) throw new Error("Static host");
-          const data = await res.json();
-          if (!data.ok) throw new Error("Not found");
-          net.transport = "http";
-          settings.mode = "net";
-          settings.p1Char = data.hostChar;
-          settings.mapId = data.mapId;
-          settings.goal = data.goal;
-          currentMap = MAPS[settings.mapId] || MAPS.farm;
-          net.role = "guest";
-          net.room = data.room;
-          net.guestChar = data.guestChar;
 
-          players = [
-            createPlayer("chicken", 150, H / 2, true),
-            createPlayer("banana", W - 150, H / 2, false),
-          ];
-          hazards = [];
-          pickups = [];
-          particles = [];
-          floatingTexts = [];
-          gameState = "playing";
-
-          menuOverlay.classList.add("hidden");
-          lobbyOverlay.classList.add("hidden");
-          inviteOverlay.classList.add("hidden");
-          pauseOverlay.classList.add("hidden");
-          victoryOverlay.classList.add("hidden");
-          try { localStorage.removeItem("cb_pending_join"); } catch (e) {}
-          updateTouchLayout();
-          syncHud();
-          const myEmoji = net.guestChar === "chicken" ? "🐔 CHICKEN" : "🍌 BANANA";
-          addFloatingText(W / 2, H / 2 - 40, `⚔️ JOINED! YOU ARE ${myEmoji}!`, "#4ade80", 28);
-          startNetLoop();
-        } catch (err) {
+        if (isLocalLanHost()) {
           try {
-            await joinWebRtcRoom(code);
-          } catch (e2) {
-            alert("Could not connect to Room " + code + ". Make sure your friend has the Challenge QR open!");
+            const base = getApiBase();
+            const res = await fetch(`${base}/api/join?room=${encodeURIComponent(code)}`);
+            if (!res.ok) throw new Error("No local API");
+            const data = await res.json();
+            if (!data.ok) throw new Error("Not found");
+            net.transport = "http";
+            net.role = "guest";
+            net.room = data.room;
+            finishGuestJoin(data.hostChar, data.guestChar, data.mapId, data.goal);
+            return;
+          } catch (err) {
+            // Fall through to WebRTC
           }
+        }
+
+        try {
+          await joinWebRtcRoom(code);
+        } catch (e2) {
+          showConnecting(code, `Could not connect to Room #${code}. Tap Retry!`, true);
         }
       }
 
