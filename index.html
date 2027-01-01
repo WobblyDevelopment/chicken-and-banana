@@ -28,6 +28,8 @@
     html, body {
       width: 100%;
       min-height: 100%;
+      overscroll-behavior: none;
+      -webkit-tap-highlight-color: transparent;
     }
 
     body {
@@ -257,6 +259,7 @@
       box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5);
       border: 4px solid rgba(255, 255, 255, 0.18);
       background: #1b2438;
+      touch-action: none;
     }
 
     #game-canvas {
@@ -264,6 +267,7 @@
       width: 100%;
       height: 100%;
       outline: none;
+      touch-action: none;
     }
 
     /* Overlays — full-viewport so mobile phones never clip the menu! */
@@ -2300,24 +2304,97 @@
 
         if (gameState !== "playing") return;
 
-        // Guest phone interpolates smoothly toward authoritative Host snapshot
-        if (net.role === "guest") {
+        // Guest phone: instant 60 FPS local prediction for YOUR character + smooth extrapolation for rival!
+        if (net.role === "guest" && players.length === 2) {
+          const myIdx = net.guestChar === "chicken" ? 0 : 1;
+          const myP = players[myIdx];
+          const otherP = players[1 - myIdx];
+          const myEvo = getEvo(myP);
+          const inp = readGuestLocalInput();
+
+          // Tick timers smoothly at 60 FPS between Host snapshots
+          if (tagCooldown > 0) tagCooldown = Math.max(0, tagCooldown - dt);
+          else if (escapeTimer > 0) escapeTimer = Math.max(0, escapeTimer - dt);
           for (const p of players) {
-            const dx = p.netX - p.x;
-            const dy = p.netY - p.y;
-            if (Math.hypot(dx, dy) > 150) {
-              p.x = p.netX;
-              p.y = p.netY;
-            } else {
-              const lerp = Math.min(1, dt * 18);
-              p.x += dx * lerp;
-              p.y += dy * lerp;
+            if (p.cooldown > 0) p.cooldown = Math.max(0, p.cooldown - dt);
+            if (p.powerTimer > 0) p.powerTimer = Math.max(0, p.powerTimer - dt);
+            if (p.spinTimer > 0) p.spinTimer = Math.max(0, p.spinTimer - dt);
+            if (p.dashTimer > 0) p.dashTimer = Math.max(0, p.dashTimer - dt);
+          }
+
+          // 1. Instant local movement prediction for Guest's own character (0ms thumb lag!)
+          if (myP.spinTimer > 0) {
+            myP.vx *= 0.92;
+            myP.vy *= 0.92;
+          } else if (myP.dashTimer > 0) {
+            myP.vx = (myP.dashDirX || myP.facingX) * myEvo.dashSpeed;
+            myP.vy = (myP.dashDirY || myP.facingY) * myEvo.dashSpeed;
+          } else {
+            let spd = myEvo.speed;
+            if (myP.isIt && myP.level === 1 && otherP.level >= 2) spd *= 1.15;
+            else if (myP.isIt) spd *= 1.07;
+            if (myP.powerKind === "turbo" && myP.powerTimer > 0) spd *= 1.45;
+            if (myP.powerKind === "mini" && myP.powerTimer > 0) spd *= 1.24;
+            const len = Math.hypot(inp.ix, inp.iy);
+            if (len > 0.05) {
+              myP.facingX = inp.ix / len;
+              myP.facingY = inp.iy / len;
             }
+            const acc = Math.min(1, dt * 14);
+            myP.vx += (inp.ix * spd - myP.vx) * acc;
+            myP.vy += (inp.iy * spd - myP.vy) * acc;
+          }
+
+          myP.x += myP.vx * dt;
+          myP.y += myP.vy * dt;
+          const myWall = 24 + myP.radius;
+          myP.x = clamp(myP.x, myWall, W - myWall);
+          myP.y = clamp(myP.y, myWall, H - myWall);
+          if (!(myP.powerKind === "ghost" && myP.powerTimer > 0)) {
+            for (const o of currentMap.obstacles) resolveCircleRect(myP, o);
+          }
+
+          // Gentle reconciliation toward Host's authoritative position (no rubber-band stutter!)
+          const mdx = myP.netX - myP.x;
+          const mdy = myP.netY - myP.y;
+          const merr = Math.hypot(mdx, mdy);
+          if (merr > 140) {
+            myP.x = myP.netX;
+            myP.y = myP.netY;
+          } else if (merr > 18) {
+            const fix = Math.min(1, dt * (merr > 65 ? 9 : 4.2));
+            myP.x += mdx * fix;
+            myP.y += mdy * fix;
+          }
+          if (myP.vx > 24) myP.flipDir = 1;
+          else if (myP.vx < -24) myP.flipDir = -1;
+
+          // 2. Smooth velocity extrapolation for Host's character (zero stop-start!)
+          const sinceSnap = (performance.now() - (net.lastSnapMs || 0)) / 1000;
+          if (sinceSnap < 0.14) {
+            otherP.netX = clamp(otherP.netX + otherP.vx * dt, 49, W - 49);
+            otherP.netY = clamp(otherP.netY + otherP.vy * dt, 49, H - 49);
+          }
+          const odx = otherP.netX - otherP.x;
+          const ody = otherP.netY - otherP.y;
+          if (Math.hypot(odx, ody) > 150) {
+            otherP.x = otherP.netX;
+            otherP.y = otherP.netY;
+          } else {
+            const olerp = Math.min(1, dt * 13);
+            otherP.x += odx * olerp;
+            otherP.y += ody * olerp;
+          }
+
+          for (const p of players) {
             const ms = Math.hypot(p.vx, p.vy);
             if (ms > 25) p.walkPhase += dt * (ms * 0.055);
             p.squash += (1 - p.squash) * Math.min(1, dt * 10);
           }
-          for (const pk of pickups) pk.bob += dt * 4;
+          for (const pk of pickups) pk.bob += dt * 4.2;
+
+          // Push Guest input immediately whenever thumb direction changes!
+          maybeSendGuestInputFast(inp);
           updateHudBars();
           syncTouchButtons();
           return;
@@ -3484,8 +3561,13 @@
         ctx.restore();
       }
 
+      let lastCanvasSyncMs = -1000;
       function render() {
-        syncCanvasSize();
+        const nowMs = performance.now();
+        if (nowMs - lastCanvasSyncMs > 450) {
+          lastCanvasSyncMs = nowMs;
+          syncCanvasSize();
+        }
         const cw = canvas.width;
         const ch = canvas.height;
         const scale = Math.min(cw / W, ch / H);
@@ -3679,7 +3761,11 @@
         ensureAudio();
         if (settings.mode === "1p" || settings.mode === "net") {
           touchState.p1.power = true;
-          if (net.role === "guest") net.localPowerSeq++;
+          if (net.role === "guest") {
+            net.localPowerSeq++;
+            triggerGuestPredictedPower();
+            maybeSendGuestInputFast(readGuestLocalInput(), true);
+          }
         } else {
           touchState.p2.power = true;
         }
@@ -4192,6 +4278,13 @@
         net.busy = false;
         net.guestInitialized = false;
         net.hostStarted = false;
+        net.hostSeq = 0;
+        net.lastHostSeq = 0;
+        net.lastSnapMs = 0;
+        net.lastSentIx = 0;
+        net.lastSentIy = 0;
+        net.lastSentSeq = 0;
+        net.lastInputSendMs = 0;
         net.remoteInput = { ix: 0, iy: 0, power: false };
         net.lastGuestSeq = 0;
         net.localPowerSeq = 0;
@@ -4409,8 +4502,9 @@
         };
       }
 
-      function serializeHostState() {
-        return JSON.stringify({
+      function buildHostStateObj() {
+        return {
+          sq: ++net.hostSeq,
           st: gameState,
           m: settings.mapId,
           g: settings.goal,
@@ -4454,11 +4548,20 @@
                   victoryStats.innerHTML,
                 ]
               : null,
-        });
+        };
+      }
+
+      function serializeHostState() {
+        return JSON.stringify(buildHostStateObj());
       }
 
       function applyHostStateOnGuest(s) {
         if (!s || !s.p || s.p.length < 2) return;
+        // Ignore out-of-order / stale packets so characters NEVER teleport backwards!
+        if (s.sq && s.sq <= net.lastHostSeq) return;
+        if (s.sq) net.lastHostSeq = s.sq;
+        net.lastSnapMs = performance.now();
+
         const prevState = gameState;
         const prevL0 = players[0] ? players[0].level : 1;
         const prevL1 = players[1] ? players[1].level : 1;
@@ -4473,20 +4576,24 @@
         tagCooldown = s.tc || 0;
         escapeTimer = s.et || 0;
 
+        const myIdx = net.guestChar === "chicken" ? 0 : 1;
         for (let i = 0; i < 2; i++) {
           const arr = s.p[i];
           const p = players[i];
           if (!p) continue;
           p.netX = arr[0];
           p.netY = arr[1];
-          p.vx = arr[2];
-          p.vy = arr[3];
-          p.flipDir = arr[4];
+          // Keep Guest's own predicted velocity smooth unless slipping/dashing from Host
+          if (i !== myIdx || arr[10] > 0) {
+            p.vx = arr[2];
+            p.vy = arr[3];
+            p.flipDir = arr[4];
+          }
           p.level = arr[5];
           p.isIt = arr[6] === 1;
           p.tagsMade = arr[7];
           p.cooldown = arr[8];
-          p.dashTimer = arr[9];
+          if (arr[9] > p.dashTimer) p.dashTimer = arr[9];
           p.spinTimer = arr[10];
           p.powerKind = arr[11] || "";
           p.powerTimer = arr[12] || 0;
@@ -4591,6 +4698,42 @@
         return { ix: +ix.toFixed(2), iy: +iy.toFixed(2), seq: net.localPowerSeq };
       }
 
+      function triggerGuestPredictedPower() {
+        if (net.role !== "guest" || players.length < 2) return;
+        const myP = net.guestChar === "chicken" ? players[0] : players[1];
+        const evo = getEvo(myP);
+        if (!evo.hasPower || myP.cooldown > 0 || myP.spinTimer > 0) return;
+        myP.cooldown = evo.cooldown;
+        myP.dashTimer = evo.dashDuration;
+        myP.dashDirX = myP.facingX || (myP.type === "chicken" ? 1 : -1);
+        myP.dashDirY = myP.facingY || 0;
+        myP.squash = 1.3;
+        if (myP.type === "chicken") SFX.dashChicken();
+        else SFX.dashBanana();
+        spawnParticles(myP.x, myP.y, 12, myP.type === "chicken" ? ["#ffffff", "#ffcf40"] : ["#ffe135", "#38d9a9"], {
+          speedMax: 220,
+        });
+      }
+
+      function maybeSendGuestInputFast(inp, force = false) {
+        if (net.transport !== "relay" || net.role !== "guest" || !net.relay || !net.relay.isReady()) return;
+        const now = performance.now();
+        const changed =
+          Math.abs(inp.ix - net.lastSentIx) > 0.08 ||
+          Math.abs(inp.iy - net.lastSentIy) > 0.08 ||
+          inp.seq !== net.lastSentSeq ||
+          (inp.ix === 0 && inp.iy === 0 && (net.lastSentIx !== 0 || net.lastSentIy !== 0));
+        if (force || (changed && now - net.lastInputSendMs >= 26)) {
+          net.lastSentIx = inp.ix;
+          net.lastSentIy = inp.iy;
+          net.lastSentSeq = inp.seq;
+          net.lastInputSendMs = now;
+          try {
+            net.relay.publish(`cbtag/v2/${net.room}/g`, { type: "input", input: inp });
+          } catch (e) {}
+        }
+      }
+
       function startNetLoop() {
         if (net.timer) clearInterval(net.timer);
         if (net.transport === "relay") {
@@ -4600,16 +4743,21 @@
               if (net.role === "host" && gameState !== "menu") {
                 net.relay.publish(`cbtag/v2/${net.room}/h`, {
                   type: "state",
-                  state: JSON.parse(serializeHostState()),
+                  state: buildHostStateObj(),
                 });
               } else if (net.role === "guest") {
+                const inp = readGuestLocalInput();
+                net.lastSentIx = inp.ix;
+                net.lastSentIy = inp.iy;
+                net.lastSentSeq = inp.seq;
+                net.lastInputSendMs = performance.now();
                 net.relay.publish(`cbtag/v2/${net.room}/g`, {
                   type: "input",
-                  input: readGuestLocalInput(),
+                  input: inp,
                 });
               }
             } catch (e) {}
-          }, 50);
+          }, net.role === "host" ? 38 : 60);
           return;
         }
 
